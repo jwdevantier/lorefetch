@@ -38,9 +38,13 @@ const (
 	userAgent = "Lorefetch/1.x (https://github.com/jwdevantier/lorefetch)"
 
 	fetchTimeoutSeconds = 60
-	cacheVersion        = 1
+	cacheVersion        = 2
 	mailFileMode        = 0644
 	maildirMode         = 0755
+
+	// Fudge factor for incremental fetches (like lei's 48 hours)
+	// This handles clock skew and late-arriving messages
+	fudgeSeconds = 48 * 60 * 60
 )
 
 func dbgLog(fmt string, args ...any) {
@@ -87,9 +91,10 @@ type LoreSearcher struct {
 }
 
 type MaildirCache struct {
-	Version int
-	/// <sha1('msg-id') -> bool
-	Cache map[string]bool
+	Version   int
+	Cache     map[string]bool // sha1('msg-id') -> bool
+	LastFetch int64           // Unix timestamp of last successful fetch
+	LastQuery string          // Query used for last fetch (to detect changes)
 }
 
 func NewMaildirCache() *MaildirCache {
@@ -97,6 +102,62 @@ func NewMaildirCache() *MaildirCache {
 		Version: cacheVersion,
 		Cache:   make(map[string]bool),
 	}
+}
+
+// CanDoIncrementalFetch determines whether to do incremental or full fetch.
+// Returns the timestamp to use for dt: constraint, or 0 if full fetch needed.
+//
+// Decision logic:
+//   - Case 1: No cache file exists (c == nil)
+//     First fetch to this maildir. Do full query, save timestamp after.
+//   - Case 2: Cache exists but no timestamp (LastFetch == 0)
+//     Old cache format or never completed. Do full query, save timestamp after.
+//   - Case 3: Cache exists with timestamp but query changed
+//     User modified query. Do full query with new query, save after.
+//   - Case 4: Cache exists with matching timestamp and query
+//     Normal incremental. Add dt: constraint, save updated timestamp after.
+func (c *MaildirCache) CanDoIncrementalFetch(currentQuery string) int64 {
+	// Case 1 & 2: No cache or no timestamp - full fetch
+	if c == nil || c.LastFetch == 0 {
+		return 0
+	}
+	// Case 3: Query changed - full fetch
+	if c.LastQuery != currentQuery {
+		dbgLog("query changed, doing full fetch")
+		dbgLog("  old: %s", c.LastQuery)
+		dbgLog("  new: %s", currentQuery)
+		return 0
+	}
+	// Case 4: Incremental fetch - apply 48h fudge factor
+	since := c.LastFetch - fudgeSeconds
+	if since < 0 {
+		since = 0
+	}
+	return since
+}
+
+// UpdateFetchTime updates the last fetch timestamp and query
+func (c *MaildirCache) UpdateFetchTime(query string) {
+	c.LastFetch = time.Now().Unix()
+	c.LastQuery = query
+}
+
+// buildIncrementalQuery adds a dt: (date-time) constraint to the query for incremental fetches
+// sinceTimestamp is a Unix timestamp; if 0, returns the original query unchanged
+// Uses dt: format like lei does, since rt: with numeric timestamps isn't widely supported
+func buildIncrementalQuery(query string, sinceTimestamp int64) string {
+	if sinceTimestamp == 0 {
+		return query
+	}
+
+	// Format: dt:YYYYMMDDHHMMSS..
+	// Using dt: (date-time) like lei does - rt: with numeric format not widely supported
+	t := time.Unix(sinceTimestamp, 0).UTC()
+	dtConstraint := fmt.Sprintf("dt:%s..", t.Format("20060102150405"))
+
+	// Add dt: constraint to the query (don't replace rt: - it may use relative format)
+	// Wrap original query in parentheses and AND with time constraint
+	return fmt.Sprintf("(%s) AND %s", query, dtConstraint)
 }
 
 func (c *MaildirCache) Exists(msgIdHash string) bool {
@@ -240,6 +301,9 @@ func (ls *LoreSearcher) FetchMbox(query, mailingList string) (string, error) {
 		baseSearchURL = baseURL + "/" + mailingList + "/"
 	}
 
+	// Show progress immediately so user knows we're working
+	log.Printf("Fetching from %s...", baseURL)
+
 	// Create URL with query parameters for the form action
 	u, err := url.Parse(baseSearchURL)
 	if err != nil {
@@ -286,6 +350,10 @@ func (ls *LoreSearcher) FetchMbox(query, mailingList string) (string, error) {
 	}
 	defer resp.Body.Close()
 
+	// 404 means no results for the query (common for incremental fetches with no new messages)
+	if resp.StatusCode == http.StatusNotFound {
+		return "", nil // Return empty, not an error
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("request returned status %d", resp.StatusCode)
 	}
@@ -669,23 +737,18 @@ func main() {
 	// Initialize components
 	searcher := NewLoreSearcher(config.Verbose >= 2)
 
-	// Fetch mbox content directly
-	mboxContent, err := searcher.FetchMbox(config.Query, config.List)
-	if err != nil {
-		log.Fatalf("Failed to fetch mbox: %v", err)
-	}
-
-	if strings.TrimSpace(mboxContent) == "" {
-		log.Fatal("No results found for your search query")
-	}
+	// Determine the query to use (possibly with incremental time constraint)
+	queryToUse := config.Query
+	var cache *MaildirCache
 
 	if config.Maildir != "" {
-		log.Printf("Retrieved mbox with %d lines", strings.Count(mboxContent, "\n"))
 		// Check if destination exists
 		if _, err := os.Stat(config.Maildir); err == nil {
 			if err := validateMaildirPath(config.Maildir); err != nil {
 				log.Fatalf("Maildir validation failed: %v", err)
 			}
+			// Load cache for incremental fetch check
+			cache, _ = loadCache(config.Maildir)
 		} else {
 			// Create maildir structure
 			if err := createMaildirStructure(config.Maildir); err != nil {
@@ -693,9 +756,63 @@ func main() {
 			}
 		}
 
-		// Save as maildir
+		// Check for incremental fetch (only for maildir, not mbox)
+		// CanDoIncrementalFetch handles nil cache (returns 0 for full fetch)
+		// To force full fetch, remove .lorefetch-cache.gob from maildir
+		sinceTimestamp := cache.CanDoIncrementalFetch(config.Query)
+		if sinceTimestamp > 0 {
+			queryToUse = buildIncrementalQuery(config.Query, sinceTimestamp)
+			sinceTime := time.Unix(sinceTimestamp, 0)
+			log.Printf("Incremental fetch since %s", sinceTime.Format("2006-01-02 15:04:05"))
+			dbgLog("Incremental query: %s", queryToUse)
+		}
+	}
+
+	// Fetch mbox content
+	mboxContent, err := searcher.FetchMbox(queryToUse, config.List)
+	if err != nil {
+		log.Fatalf("Failed to fetch mbox: %v", err)
+	}
+
+	// Handle empty results
+	if strings.TrimSpace(mboxContent) == "" {
+		if config.Maildir != "" {
+			// Update timestamp even if no new messages (successful fetch)
+			// Load or create cache if needed
+			if cache == nil {
+				cache, _ = loadOrInitCache(config.Maildir)
+			}
+			if cache != nil {
+				cache.UpdateFetchTime(config.Query)
+				if err := saveCache(cache, config.Maildir); err != nil {
+					log.Printf("warning: failed to save cache: %v", err)
+				}
+			}
+			log.Printf("0 new messages (no results from query)")
+		} else {
+			log.Fatal("No results found for your search query")
+		}
+		return
+	}
+
+	if config.Maildir != "" {
+		log.Printf("Retrieved mbox with %d lines", strings.Count(mboxContent, "\n"))
+
+		// Save as maildir (this will load/init cache if needed)
 		if err := saveAsMaildir(mboxContent, config.Maildir); err != nil {
 			log.Fatalf("Failed to save as maildir: %v", err)
+		}
+
+		// Update last fetch time in cache
+		// Need to reload cache since saveAsMaildir may have modified it
+		cache, err = loadCache(config.Maildir)
+		if err != nil {
+			log.Printf("warning: failed to reload cache: %v", err)
+		} else if cache != nil {
+			cache.UpdateFetchTime(config.Query)
+			if err := saveCache(cache, config.Maildir); err != nil {
+				log.Printf("warning: failed to save cache with fetch time: %v", err)
+			}
 		}
 	} else if config.Mbox != "" {
 		log.Printf("Retrieved mbox with %d lines", strings.Count(mboxContent, "\n"))
