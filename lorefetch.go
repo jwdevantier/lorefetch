@@ -12,6 +12,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -37,10 +39,22 @@ const (
 	baseURL   = "https://lore.kernel.org"
 	userAgent = "Lorefetch/1.x (https://github.com/jwdevantier/lorefetch)"
 
-	fetchTimeoutSeconds = 60
-	cacheVersion        = 2
-	mailFileMode        = 0644
-	maildirMode         = 0755
+	// Timeout for receiving response headers (not total request time)
+	headerTimeoutSeconds = 60
+
+	// Idle timeout - if no data received for this long, abort
+	idleTimeoutSeconds = 60
+
+	// Cache checkpoint interval - save progress periodically
+	cacheCheckpointMessages = 500
+	cacheCheckpointInterval = 60 * time.Second
+
+	// Size of peek buffer for Anubis challenge detection
+	anubisPeekSize = 4096
+
+	cacheVersion = 2
+	mailFileMode = 0644
+	maildirMode  = 0755
 
 	// Fudge factor for incremental fetches (like lei's 48 hours)
 	// This handles clock skew and late-arriving messages
@@ -95,6 +109,89 @@ type MaildirCache struct {
 	Cache     map[string]bool // sha1('msg-id') -> bool
 	LastFetch int64           // Unix timestamp of last successful fetch
 	LastQuery string          // Query used for last fetch (to detect changes)
+}
+
+// IdleTimeoutReader wraps an io.Reader and enforces a timeout between reads.
+// Unlike http.Client.Timeout which is a total timeout, this only triggers
+// if no data is received for the specified duration. This allows large
+// downloads to proceed as long as data keeps flowing.
+//
+// Note: On timeout, the goroutine performing the underlying read may leak
+// if the reader blocks indefinitely. This is acceptable for HTTP response
+// bodies since closing the response body will unblock the read.
+type IdleTimeoutReader struct {
+	reader  io.Reader
+	timeout time.Duration
+}
+
+func NewIdleTimeoutReader(r io.Reader, timeout time.Duration) *IdleTimeoutReader {
+	return &IdleTimeoutReader{reader: r, timeout: timeout}
+}
+
+func (r *IdleTimeoutReader) Read(p []byte) (int, error) {
+	type result struct {
+		n   int
+		err error
+	}
+
+	done := make(chan result, 1)
+	go func() {
+		n, err := r.reader.Read(p)
+		done <- result{n, err}
+	}()
+
+	select {
+	case res := <-done:
+		return res.n, res.err
+	case <-time.After(r.timeout):
+		return 0, fmt.Errorf("read timeout: no data received for %v", r.timeout)
+	}
+}
+
+// MboxStreamParser parses mbox format incrementally from an io.Reader.
+// Instead of loading the entire mbox into memory, it yields one message
+// at a time, enabling constant memory usage regardless of mbox size.
+type MboxStreamParser struct {
+	reader    *bufio.Reader
+	msgBuf    bytes.Buffer
+	inMessage bool
+}
+
+func NewMboxStreamParser(r io.Reader) *MboxStreamParser {
+	return &MboxStreamParser{
+		reader: bufio.NewReader(r),
+	}
+}
+
+// Next returns the next message from the mbox stream.
+// Returns io.EOF when no more messages are available.
+// The returned byte slice is valid until the next call to Next.
+func (p *MboxStreamParser) Next() ([]byte, error) {
+	p.msgBuf.Reset()
+
+	for {
+		line, err := p.reader.ReadBytes('\n')
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+
+		if bytes.HasPrefix(line, []byte("From ")) {
+			if p.inMessage && p.msgBuf.Len() > 0 {
+				return p.msgBuf.Bytes(), nil
+			}
+			p.inMessage = true
+			continue
+		}
+
+		if err == io.EOF {
+			if p.msgBuf.Len() > 0 {
+				return p.msgBuf.Bytes(), nil
+			}
+			return nil, io.EOF
+		}
+
+		p.msgBuf.Write(line)
+	}
 }
 
 func NewMaildirCache() *MaildirCache {
@@ -170,10 +267,19 @@ func (c *MaildirCache) Add(msgIdHash string) {
 
 func NewLoreSearcher(verbose bool) *LoreSearcher {
 	jar, _ := cookiejar.New(nil)
+
+	// Use a transport with header timeout instead of total request timeout.
+	// This allows large downloads to proceed as long as headers arrive
+	// promptly. The actual body reading is protected by IdleTimeoutReader.
+	transport := &http.Transport{
+		ResponseHeaderTimeout: headerTimeoutSeconds * time.Second,
+	}
+
 	return &LoreSearcher{
 		client: &http.Client{
-			Timeout: fetchTimeoutSeconds * time.Second,
-			Jar:     jar,
+			Transport: transport,
+			Jar:       jar,
+			// No Timeout - we use IdleTimeoutReader for body reads
 		},
 		verbose: verbose,
 	}
@@ -294,40 +400,37 @@ func (ls *LoreSearcher) handleAnubisChallengeFromResponse(body, originalURL stri
 	return nil
 }
 
-func (ls *LoreSearcher) FetchMbox(query, mailingList, target string) (string, error) {
-	// Determine search URL with query parameters
+// buildSearchRequest creates the HTTP request for fetching mbox content from lore.
+// Returns the request, search URL (for Anubis redirect), and form data (for retries).
+func (ls *LoreSearcher) buildSearchRequest(query, mailingList, target string) (*http.Request, string, url.Values, error) {
 	baseSearchURL := baseURL + "/all/"
 	if mailingList != "" {
 		baseSearchURL = baseURL + "/" + mailingList + "/"
 	}
 
-	// Show progress immediately so user knows we're working
 	log.Printf("Fetching %s...", target)
 
-	// Create URL with query parameters for the form action
 	u, err := url.Parse(baseSearchURL)
 	if err != nil {
-		return "", fmt.Errorf("parsing URL: %w", err)
+		return nil, "", nil, fmt.Errorf("parsing URL: %w", err)
 	}
 	q := u.Query()
 	q.Set("q", query)
-	q.Set("x", "m") // This will be the form action URL
+	q.Set("x", "m")
 	u.RawQuery = q.Encode()
 	searchURL := u.String()
 
 	ls.log("Fetching mbox from: %s", searchURL)
 	ls.log("Query: %s", query)
 
-	// Create POST request to the form with full threads parameter
 	data := url.Values{}
-	data.Set("x", "full threads") // This triggers mbox download
+	data.Set("x", "full threads")
 
 	req, err := http.NewRequest("POST", searchURL, strings.NewReader(data.Encode()))
 	if err != nil {
-		return "", fmt.Errorf("creating request: %w", err)
+		return nil, "", nil, fmt.Errorf("creating request: %w", err)
 	}
 
-	// Set headers to match your curl command
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.5")
@@ -343,22 +446,61 @@ func (ls *LoreSearcher) FetchMbox(query, mailingList, target string) (string, er
 	req.Header.Set("Sec-Fetch-User", "?1")
 	req.Header.Set("Priority", "u=0, i")
 
-	// Execute the request
+	return req, searchURL, data, nil
+}
+
+// retryAfterAnubis creates and executes a retry request after solving an Anubis challenge.
+func (ls *LoreSearcher) retryAfterAnubis(searchURL string, data url.Values, headers http.Header) (*http.Response, error) {
+	ls.log("Retrying original request after solving challenge")
+
+	retryReq, err := http.NewRequest("POST", searchURL, strings.NewReader(data.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("creating retry request: %w", err)
+	}
+	retryReq.Header = headers.Clone()
+
+	resp, err := ls.client.Do(retryReq)
+	if err != nil {
+		return nil, fmt.Errorf("retry request failed: %w", err)
+	}
+
+	ls.log("Retry response status: %d", resp.StatusCode)
+
+	if resp.StatusCode != http.StatusOK {
+		retryBody, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		ls.log("Retry response body (first 500 chars): %s", string(retryBody)[:min(500, len(retryBody))])
+		return nil, fmt.Errorf("retry request returned status %d", resp.StatusCode)
+	}
+
+	return resp, nil
+}
+
+// isAnubisChallenge checks if content appears to be an Anubis bot protection page.
+func isAnubisChallenge(content []byte) bool {
+	return bytes.Contains(content, []byte("anubis_challenge")) ||
+		bytes.Contains(content, []byte("Making sure you&#39;re not a bot"))
+}
+
+func (ls *LoreSearcher) FetchMbox(query, mailingList, target string) (string, error) {
+	req, searchURL, data, err := ls.buildSearchRequest(query, mailingList, target)
+	if err != nil {
+		return "", err
+	}
+
 	resp, err := ls.client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
-	// 404 means no results for the query (common for incremental fetches with no new messages)
 	if resp.StatusCode == http.StatusNotFound {
-		return "", nil // Return empty, not an error
+		return "", nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("request returned status %d", resp.StatusCode)
 	}
 
-	// Handle response - check if it's gzipped
 	var reader io.Reader = resp.Body
 	if resp.Header.Get("Content-Encoding") == "gzip" {
 		gzReader, err := gzip.NewReader(resp.Body)
@@ -369,7 +511,6 @@ func (ls *LoreSearcher) FetchMbox(query, mailingList, target string) (string, er
 		reader = gzReader
 	}
 
-	// Read the mbox content
 	content, err := io.ReadAll(reader)
 	if err != nil {
 		return "", fmt.Errorf("reading content: %w", err)
@@ -378,43 +519,19 @@ func (ls *LoreSearcher) FetchMbox(query, mailingList, target string) (string, er
 	mboxContent := string(content)
 	ls.log("Received %d bytes (%d lines)", len(content), strings.Count(mboxContent, "\n"))
 
-	// Check if we got an Anubis challenge instead of mbox content
-	if strings.Contains(mboxContent, "Making sure you&#39;re not a bot") || strings.Contains(mboxContent, "anubis_challenge") {
+	if isAnubisChallenge(content) {
 		ls.log("Detected Anubis bot protection, solving challenge...")
 
-		// Solve the Anubis challenge using the current response
 		if err := ls.handleAnubisChallengeFromResponse(mboxContent, searchURL); err != nil {
 			return "", fmt.Errorf("handling Anubis protection: %w", err)
 		}
 
-		// Retry the original request
-		ls.log("Retrying original request after solving challenge")
-
-		// Create a fresh POST request (the original might be consumed)
-		retryReq, err := http.NewRequest("POST", searchURL, strings.NewReader(data.Encode()))
+		resp2, err := ls.retryAfterAnubis(searchURL, data, req.Header)
 		if err != nil {
-			return "", fmt.Errorf("creating retry request: %w", err)
-		}
-
-		// Copy all headers from original request
-		retryReq.Header = req.Header.Clone()
-
-		resp2, err := ls.client.Do(retryReq)
-		if err != nil {
-			return "", fmt.Errorf("retry request failed: %w", err)
+			return "", err
 		}
 		defer resp2.Body.Close()
 
-		ls.log("Retry response status: %d", resp2.StatusCode)
-
-		if resp2.StatusCode != http.StatusOK {
-			// Log response body for debugging
-			retryBody, _ := io.ReadAll(resp2.Body)
-			ls.log("Retry response body (first 500 chars): %s", string(retryBody)[:min(500, len(retryBody))])
-			return "", fmt.Errorf("retry request returned status %d", resp2.StatusCode)
-		}
-
-		// Handle response again (with gzip if needed)
 		reader2 := io.Reader(resp2.Body)
 		if resp2.Header.Get("Content-Encoding") == "gzip" {
 			gzReader, err := gzip.NewReader(resp2.Body)
@@ -434,7 +551,6 @@ func (ls *LoreSearcher) FetchMbox(query, mailingList, target string) (string, er
 		ls.log("Retry received %d bytes (%d lines)", len(content2), strings.Count(mboxContent, "\n"))
 	}
 
-	// Check if content is gzipped (starts with gzip magic bytes)
 	if len(mboxContent) > 2 && mboxContent[0] == '\x1f' && mboxContent[1] == '\x8b' {
 		ls.log("Detected gzipped content, decompressing...")
 
@@ -453,12 +569,128 @@ func (ls *LoreSearcher) FetchMbox(query, mailingList, target string) (string, er
 		ls.log("Decompressed to %d bytes (%d lines)", len(decompressed), strings.Count(mboxContent, "\n"))
 	}
 
-	// Basic validation - mbox should contain "From " lines
 	if !strings.Contains(mboxContent, "From ") {
 		return "", fmt.Errorf("response doesn't appear to be mbox format")
 	}
 
 	return mboxContent, nil
+}
+
+// streamResponse holds a streaming response that the caller must close
+type streamResponse struct {
+	reader   io.Reader
+	response *http.Response
+	gzReader *gzip.Reader
+}
+
+func (sr *streamResponse) Read(p []byte) (int, error) {
+	return sr.reader.Read(p)
+}
+
+func (sr *streamResponse) Close() error {
+	if sr.gzReader != nil {
+		sr.gzReader.Close()
+	}
+	return sr.response.Body.Close()
+}
+
+// FetchStream returns a streaming reader for the mbox content.
+// The caller must close the returned streamResponse when done.
+// Returns nil (not an error) if no results found (404).
+func (ls *LoreSearcher) FetchStream(query, mailingList, target string) (*streamResponse, error) {
+	req, searchURL, data, err := ls.buildSearchRequest(query, mailingList, target)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := ls.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request failed: %w", err)
+	}
+
+	if resp.StatusCode == http.StatusNotFound {
+		resp.Body.Close()
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("request returned status %d", resp.StatusCode)
+	}
+
+	var bodyReader io.Reader = resp.Body
+	var gzReader *gzip.Reader
+
+	if resp.Header.Get("Content-Encoding") == "gzip" {
+		gzReader, err = gzip.NewReader(resp.Body)
+		if err != nil {
+			resp.Body.Close()
+			return nil, fmt.Errorf("creating gzip reader: %w", err)
+		}
+		bodyReader = gzReader
+	}
+
+	peek := make([]byte, anubisPeekSize)
+	n, peekErr := io.ReadFull(bodyReader, peek)
+	peek = peek[:n]
+
+	if isAnubisChallenge(peek) {
+		ls.log("Detected Anubis bot protection, solving challenge...")
+
+		rest, _ := io.ReadAll(bodyReader)
+		fullBody := append(peek, rest...)
+
+		if gzReader != nil {
+			gzReader.Close()
+		}
+		resp.Body.Close()
+
+		if err := ls.handleAnubisChallengeFromResponse(string(fullBody), searchURL); err != nil {
+			return nil, fmt.Errorf("handling Anubis protection: %w", err)
+		}
+
+		resp, err = ls.retryAfterAnubis(searchURL, data, req.Header)
+		if err != nil {
+			return nil, err
+		}
+
+		bodyReader = resp.Body
+		gzReader = nil
+
+		if resp.Header.Get("Content-Encoding") == "gzip" {
+			gzReader, err = gzip.NewReader(resp.Body)
+			if err != nil {
+				resp.Body.Close()
+				return nil, fmt.Errorf("creating gzip reader: %w", err)
+			}
+			bodyReader = gzReader
+		}
+
+		timeoutReader := NewIdleTimeoutReader(bodyReader, idleTimeoutSeconds*time.Second)
+		return &streamResponse{reader: timeoutReader, response: resp, gzReader: gzReader}, nil
+	}
+
+	if peekErr != nil && peekErr != io.EOF && peekErr != io.ErrUnexpectedEOF {
+		if gzReader != nil {
+			gzReader.Close()
+		}
+		resp.Body.Close()
+		return nil, fmt.Errorf("reading response: %w", peekErr)
+	}
+
+	combinedReader := io.MultiReader(bytes.NewReader(peek), bodyReader)
+
+	if len(peek) >= 2 && peek[0] == 0x1f && peek[1] == 0x8b {
+		ls.log("Detected gzipped content (magic bytes), decompressing...")
+		gzReader, err = gzip.NewReader(combinedReader)
+		if err != nil {
+			resp.Body.Close()
+			return nil, fmt.Errorf("creating gzip reader for content: %w", err)
+		}
+		combinedReader = gzReader
+	}
+
+	timeoutReader := NewIdleTimeoutReader(combinedReader, idleTimeoutSeconds*time.Second)
+	return &streamResponse{reader: timeoutReader, response: resp, gzReader: gzReader}, nil
 }
 
 func validateMaildirPath(destPath string) error {
@@ -654,6 +886,101 @@ func saveAsMaildir(mboxContent, destPath string) error {
 	return nil
 }
 
+// streamToMaildir reads messages from a streaming mbox source and writes them
+// to a maildir incrementally. It saves cache checkpoints periodically to enable
+// resume on interruption. Messages are written to tmp/ first then renamed to
+// new/ for atomic writes.
+func streamToMaildir(stream *streamResponse, destPath string, originalQuery string) error {
+	defer stream.Close()
+
+	tmpPath := filepath.Join(destPath, "tmp")
+	newPath := filepath.Join(destPath, "new")
+
+	cache, err := loadOrInitCache(destPath)
+	if err != nil {
+		return fmt.Errorf("failed to get a cache: %w", err)
+	}
+
+	parser := NewMboxStreamParser(stream)
+
+	numTotal := 0
+	numSaved := 0
+	lastCheckpoint := time.Now()
+
+	for {
+		msgBytes, err := parser.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			// Save cache for deduplication but don't update fetch time.
+			// This ensures the next run will re-fetch from the same point
+			// rather than skipping messages that arrived during this fetch.
+			saveCache(cache, destPath)
+			return fmt.Errorf("reading message %d: %w", numTotal+1, err)
+		}
+
+		numTotal++
+
+		// Parse message to get Message-ID
+		msg, err := mail.ReadMessage(bytes.NewReader(msgBytes))
+		if err != nil {
+			log.Printf("warning: cannot parse message %d, skipping", numTotal)
+			continue
+		}
+
+		msgId := msg.Header.Get("Message-ID")
+		if msgId == "" {
+			log.Printf("warning: message %d has no Message-ID, skipping", numTotal)
+			continue
+		}
+
+		hash := sha1.Sum([]byte(msgId))
+		filename := fmt.Sprintf("%x", hash)
+
+		if cache.Exists(filename) {
+			continue // Already have this message
+		}
+
+		// Write to tmp first (atomic write pattern)
+		tmpFile := filepath.Join(tmpPath, filename)
+		newFile := filepath.Join(newPath, filename)
+
+		if err := os.WriteFile(tmpFile, msgBytes, mailFileMode); err != nil {
+			return fmt.Errorf("writing message to %s: %w", tmpFile, err)
+		}
+
+		if err := os.Rename(tmpFile, newFile); err != nil {
+			os.Remove(tmpFile) // Clean up on failure
+			return fmt.Errorf("moving message to %s: %w", newFile, err)
+		}
+
+		cache.Add(filename)
+		numSaved++
+
+		// Checkpoint: save cache periodically for resume capability
+		shouldCheckpoint := numSaved%cacheCheckpointMessages == 0 ||
+			time.Since(lastCheckpoint) >= cacheCheckpointInterval
+
+		if shouldCheckpoint && numSaved > 0 {
+			if err := saveCache(cache, destPath); err != nil {
+				log.Printf("warning: failed to save checkpoint: %v", err)
+			}
+			lastCheckpoint = time.Now()
+			log.Printf("Progress: %d messages (%d new)", numTotal, numSaved)
+		}
+	}
+
+	// Final save with updated fetch time
+	cache.UpdateFetchTime(originalQuery)
+	if err := saveCache(cache, destPath); err != nil {
+		log.Printf("warning: failed to save final cache: %v", err)
+	}
+
+	log.Printf("%d new of %d messages fetched", numSaved, numTotal)
+	return nil
+}
+
 var config Config
 
 func main() {
@@ -777,17 +1104,16 @@ func main() {
 		target = config.Maildir
 	}
 
-	// Fetch mbox content
-	mboxContent, err := searcher.FetchMbox(queryToUse, config.List, target)
-	if err != nil {
-		log.Fatalf("Failed to fetch %s: %v", target, err)
-	}
+	// For maildir mode, use streaming to handle large downloads without timeout
+	// and enable resume on interruption through periodic cache checkpoints
+	if config.Maildir != "" {
+		stream, err := searcher.FetchStream(queryToUse, config.List, target)
+		if err != nil {
+			log.Fatalf("Failed to fetch %s: %v", target, err)
+		}
 
-	// Handle empty results
-	if strings.TrimSpace(mboxContent) == "" {
-		if config.Maildir != "" {
-			// Update timestamp even if no new messages (successful fetch)
-			// Load or create cache if needed
+		// nil stream means no results (404)
+		if stream == nil {
 			if cache == nil {
 				cache, _ = loadOrInitCache(config.Maildir)
 			}
@@ -798,34 +1124,28 @@ func main() {
 				}
 			}
 			log.Printf("0 new messages (no results from query)")
-		} else {
-			log.Fatal("No results found for your search query")
+			return
+		}
+
+		if err := streamToMaildir(stream, config.Maildir, config.Query); err != nil {
+			log.Fatalf("Failed to save to maildir: %v", err)
 		}
 		return
 	}
 
-	if config.Maildir != "" {
-		log.Printf("Retrieved mbox with %d lines", strings.Count(mboxContent, "\n"))
+	// For mbox file and stdout modes, use the buffered approach
+	// (these are typically used for smaller fetches or one-time exports)
+	mboxContent, err := searcher.FetchMbox(queryToUse, config.List, target)
+	if err != nil {
+		log.Fatalf("Failed to fetch %s: %v", target, err)
+	}
 
-		// Save as maildir (this will load/init cache if needed)
-		if err := saveAsMaildir(mboxContent, config.Maildir); err != nil {
-			log.Fatalf("Failed to save as maildir: %v", err)
-		}
+	if strings.TrimSpace(mboxContent) == "" {
+		log.Fatal("No results found for your search query")
+	}
 
-		// Update last fetch time in cache
-		// Need to reload cache since saveAsMaildir may have modified it
-		cache, err = loadCache(config.Maildir)
-		if err != nil {
-			log.Printf("warning: failed to reload cache: %v", err)
-		} else if cache != nil {
-			cache.UpdateFetchTime(config.Query)
-			if err := saveCache(cache, config.Maildir); err != nil {
-				log.Printf("warning: failed to save cache with fetch time: %v", err)
-			}
-		}
-	} else if config.Mbox != "" {
+	if config.Mbox != "" {
 		log.Printf("Retrieved mbox with %d lines", strings.Count(mboxContent, "\n"))
-		// Save as regular mbox file
 		if err := os.WriteFile(config.Mbox, []byte(mboxContent), 0644); err != nil {
 			log.Fatalf("Failed to save file: %v", err)
 		}
