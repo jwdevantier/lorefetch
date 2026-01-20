@@ -294,7 +294,7 @@ func (ls *LoreSearcher) handleAnubisChallengeFromResponse(body, originalURL stri
 	return nil
 }
 
-func (ls *LoreSearcher) FetchMbox(query, mailingList string) (string, error) {
+func (ls *LoreSearcher) FetchMbox(query, mailingList, target string) (string, error) {
 	// Determine search URL with query parameters
 	baseSearchURL := baseURL + "/all/"
 	if mailingList != "" {
@@ -302,7 +302,7 @@ func (ls *LoreSearcher) FetchMbox(query, mailingList string) (string, error) {
 	}
 
 	// Show progress immediately so user knows we're working
-	log.Printf("Fetching from %s...", baseURL)
+	log.Printf("Fetching %s...", target)
 
 	// Create URL with query parameters for the form action
 	u, err := url.Parse(baseSearchURL)
@@ -768,10 +768,19 @@ func main() {
 		}
 	}
 
+	// Determine target identifier for logging (maildir > mbox > query)
+	target := config.Query
+	if config.Mbox != "" {
+		target = config.Mbox
+	}
+	if config.Maildir != "" {
+		target = config.Maildir
+	}
+
 	// Fetch mbox content
-	mboxContent, err := searcher.FetchMbox(queryToUse, config.List)
+	mboxContent, err := searcher.FetchMbox(queryToUse, config.List, target)
 	if err != nil {
-		log.Fatalf("Failed to fetch mbox: %v", err)
+		log.Fatalf("Failed to fetch %s: %v", target, err)
 	}
 
 	// Handle empty results
